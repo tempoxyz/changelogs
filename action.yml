@@ -301,7 +301,7 @@ runs:
     - name: Create or update PR
       if: steps.check.outputs.hasChangelogs == 'true' || steps.check.outputs.hasPrereleases == 'true'
       id: pr
-      uses: tempoxyz/gh-actions/vendor/peter-evans/create-pull-request@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      uses: tempoxyz/gh-actions/vendor/peter-evans/create-pull-request@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       with:
         token: ${{ inputs.github-token }}
         branch: ${{ steps.resolve-branch.outputs.release_branch }}
