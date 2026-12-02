@@ -17,9 +17,10 @@ jobs:
     if: github.repository == 'tempoxyz/changelogs' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
       contents: read
-      id-token: write
+      id-token: write # secure-runner and the STS exchange
+    outputs:
+      release-tags: ${{ steps.changelogs.outputs.releaseTags }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -44,7 +45,8 @@ jobs:
         id: changelogs
         uses: $/
         with:
-          crate-token: ${{ secrets.CARGO_REGISTRY_TOKEN }} # zizmor: ignore[secrets-outside-env] Publishing is restricted to pushes on the protected master branch above.
+          # The verify and publish jobs below upload the crate with trusted publishing.
+          publish-mode: tags-only
           conventional-commit: true
           github-token: ${{ steps.app-token.outputs.token }}
           # Releases are immutable once published, so binary.yml attaches the
@@ -53,13 +55,74 @@ jobs:
           # Keep Cargo.lock in sync with the bumped version so locked installs work.
           post-version-command: cargo metadata --format-version=1 > /dev/null
 
-      # Also run when a later action step failed, so drafts that were created
-      # still get their binaries and are published.
-      - name: Build release binaries
-        if: ${{ !cancelled() && steps.changelogs.outputs.releaseTags != '' && steps.changelogs.outputs.releaseTags != '[]' }}
+  # Builds the crate with a dry run outside the crates-io environment, so no
+  # build script runs in a job crates.io trusts. Also runs when a later action
+  # step failed, so drafts that were created still get released.
+  verify:
+    needs: release
+    if: ${{ !cancelled() && needs.release.outputs.release-tags != '' && needs.release.outputs.release-tags != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # secure-runner only: crates.io trusts only the crates-io environment.
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.99.1
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          dry-run: true
+
+  publish:
+    needs: verify
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.99.1
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          verify: false
+
+  # binary.yml attaches the binaries to the drafts and then publishes them, so
+  # a release goes public only once its crate is on crates.io.
+  binaries:
+    name: Build release binaries
+    needs: [release, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      id-token: write # secure-runner
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - name: Dispatch binary builds
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAGS: ${{ steps.changelogs.outputs.releaseTags }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAGS: ${{ needs.release.outputs.release-tags }}
         run: |
           for tag in $(jq -r '.[]' <<< "$RELEASE_TAGS"); do
             gh workflow run binary.yml \
