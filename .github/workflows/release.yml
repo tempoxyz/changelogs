@@ -17,9 +17,10 @@ jobs:
     if: github.repository == 'tempoxyz/changelogs' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
       contents: read
-      id-token: write
+      id-token: write # secure-runner and the STS exchange
+    outputs:
+      release-tags: ${{ steps.changelogs.outputs.releaseTags }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -44,7 +45,8 @@ jobs:
         id: changelogs
         uses: $/
         with:
-          crate-token: ${{ secrets.CARGO_REGISTRY_TOKEN }} # zizmor: ignore[secrets-outside-env] Publishing is restricted to pushes on the protected master branch above.
+          # The verify and publish jobs below upload the crate with trusted publishing.
+          publish-mode: tags-only
           conventional-commit: true
           github-token: ${{ steps.app-token.outputs.token }}
           # Releases are immutable once published, so binary.yml attaches the
@@ -53,16 +55,180 @@ jobs:
           # Keep Cargo.lock in sync with the bumped version so locked installs work.
           post-version-command: cargo metadata --format-version=1 > /dev/null
 
-      # Also run when a later action step failed, so drafts that were created
-      # still get their binaries and are published.
-      - name: Build release binaries
-        if: ${{ !cancelled() && steps.changelogs.outputs.releaseTags != '' && steps.changelogs.outputs.releaseTags != '[]' }}
+  # Decides whether to upload: the crate's current version has a release tag
+  # but is not on crates.io yet. Runs on every push, so an upload that failed
+  # is retried by the next run, and verify and publish build the tagged commit.
+  check:
+    name: Check crates.io
+    needs: release
+    if: ${{ !cancelled() && github.repository == 'tempoxyz/changelogs' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # secure-runner only. This job runs no repository or dependency code.
+    outputs:
+      should-publish: ${{ steps.check.outputs.should_publish }}
+      tag: ${{ steps.check.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full commit history without file contents, for the ancestry check.
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: Find an unpublished release
+        id: check
+        env:
+          RELEASE_BRANCH: master
+        run: |
+          set -euo pipefail
+          # Prints "name version" of the Cargo.toml read from stdin.
+          read_package() {
+            python3 -c '
+          import sys, tomllib
+          pkg = tomllib.loads(sys.stdin.read())["package"]
+          print(pkg["name"], pkg["version"])
+          '
+          }
+          read -r name version < <(read_package < Cargo.toml)
+          # changelogs tags root-format releases v{version}.
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A "$GITHUB_REPOSITORY release workflow ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$name/$version")
+          case "$status" in
+            200)
+              echo "$name $version is already on crates.io"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            404) ;;
+            *)
+              echo "::error::crates.io returned HTTP $status for $name $version"
+              exit 1
+              ;;
+          esac
+
+          # The tag may have been created after checkout, so ask the remote.
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || rc=$?
+          case "$rc" in
+            0) ;;
+            2)
+              echo "$name $version is not on crates.io and $tag does not exist yet"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *)
+              echo "::error::git ls-remote failed for $tag"
+              exit 1
+              ;;
+          esac
+
+          # Publish the tag only if it points to a commit on the release
+          # branch whose Cargo.toml has this package name and version.
+          git fetch --no-tags --force origin \
+            "+refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH" \
+            "+refs/tags/$tag:refs/tags/$tag"
+          sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          if ! git merge-base --is-ancestor "$sha" "refs/remotes/origin/$RELEASE_BRANCH"; then
+            echo "::error::$tag ($sha) is not on $RELEASE_BRANCH"
+            exit 1
+          fi
+          tag_name="" tag_version=""
+          read -r tag_name tag_version < <(git show "$sha:Cargo.toml" | read_package) || true
+          if [[ "$tag_name" != "$name" || "$tag_version" != "$version" ]]; then
+            echo "::error::$tag ($sha) has '$tag_name $tag_version' in Cargo.toml, expected '$name $version'"
+            exit 1
+          fi
+          echo "$name $version is not on crates.io: publishing $tag ($sha)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+
+  # Builds the crate with a dry run outside the crates-io environment. The job
+  # is defined in crates-verify.yml, so its OIDC token carries that file's
+  # job_workflow_ref, which .github/sts/release.sts.yaml does not match.
+  verify:
+    needs: check
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.should-publish == 'true' }}
+    permissions:
+      contents: read
+      id-token: write # secure-runner
+    uses: $/.github/workflows/crates-verify.yml
+    with:
+      ref: ${{ needs.check.outputs.sha }}
+
+  publish:
+    needs: [check, verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          toolchain: 1.99.1
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          verify: false
+
+  # binary.yml attaches the binaries to the drafts and then publishes them, so
+  # a release goes public only once its crate is on crates.io: after publish
+  # when this run uploads the crate, right away when it is already there. A
+  # run that retries an upload also dispatches the tag it published. Also runs
+  # when a later action step failed, so drafts that were created still get
+  # released.
+  binaries:
+    name: Build release binaries
+    needs: [release, check, publish]
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && (
+        needs.publish.result == 'success' ||
+        (needs.check.outputs.should-publish != 'true' &&
+          needs.release.outputs.release-tags != '' && needs.release.outputs.release-tags != '[]')
+      ) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      id-token: write # secure-runner
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - name: Dispatch binary builds
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAGS: ${{ steps.changelogs.outputs.releaseTags }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAGS: ${{ needs.release.outputs.release-tags }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISHED_TAG: ${{ needs.check.outputs.tag }}
         run: |
-          for tag in $(jq -r '.[]' <<< "$RELEASE_TAGS"); do
+          set -euo pipefail
+          tags=$(jq -r '.[]' <<< "${RELEASE_TAGS:-[]}")
+          if [[ "$PUBLISH_RESULT" == success ]]; then
+            tags+=$'\n'"$PUBLISHED_TAG"
+          fi
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
             gh workflow run binary.yml \
               --ref "$GITHUB_REF_NAME" \
               --field tag="$tag"
-          done
+          done < <(sort -u <<< "$tags")
