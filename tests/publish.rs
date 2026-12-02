@@ -330,3 +330,127 @@ fn python_is_published_queries_exact_release() {
         std::env::remove_var("CHANGELOGS_PYPI_URL");
     }
 }
+
+/// Writes executable stand-ins for `python` and `twine` into `bin` that log
+/// their arguments to `log`: `python -m build` writes a wheel and an sdist,
+/// `python -m pypi_attestations sign` writes each file's attestation.
+#[cfg(unix)]
+fn fake_python_tools(bin: &Path, log: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let python = format!(
+        r#"#!/bin/sh
+echo "python $*" >> "{log}"
+if [ "$1 $2" = "-m build" ]; then
+  mkdir -p dist
+  : > dist/my_tool-1.0.0-py3-none-any.whl
+  : > dist/my_tool-1.0.0.tar.gz
+elif [ "$1 $2 $3" = "-m pypi_attestations sign" ]; then
+  shift 3
+  for f in "$@"; do : > "$f.publish.attestation"; done
+fi
+"#,
+        log = log.display()
+    );
+    let twine = format!("#!/bin/sh\necho \"twine $*\" >> \"{}\"\n", log.display());
+    for (name, body) in [("python", python), ("twine", twine)] {
+        let path = bin.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Publishes a Python package with stand-in tools, with or without
+/// `CHANGELOGS_PYPI_ATTESTATIONS`, and returns what the tools were called with.
+#[cfg(unix)]
+fn python_publish_log(attestations: Option<&str>) -> String {
+    let dir = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap();
+    let log = bin.path().join("calls.log");
+    fake_python_tools(bin.path(), &log);
+
+    let manifest = dir.path().join("pyproject.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"my-tool\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let pkg = Package {
+        name: "my-tool".to_string(),
+        version: Version::new(1, 0, 0),
+        path: dir.path().to_path_buf(),
+        manifest_path: manifest,
+        dependencies: vec![],
+        publishable: true,
+    };
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    // SAFETY: serialized via #[serial]; no concurrent env mutation.
+    unsafe {
+        std::env::set_var("PATH", format!("{}:{}", bin.path().display(), old_path));
+        std::env::set_var("TWINE_USERNAME", "__token__");
+        std::env::set_var("TWINE_PASSWORD", "pypi-test");
+        match attestations {
+            Some(v) => std::env::set_var("CHANGELOGS_PYPI_ATTESTATIONS", v),
+            None => std::env::remove_var("CHANGELOGS_PYPI_ATTESTATIONS"),
+        }
+    }
+    let result = ecosystems::publish(Ecosystem::Python, &pkg, false, None);
+    unsafe {
+        std::env::set_var("PATH", old_path);
+        std::env::remove_var("TWINE_PASSWORD");
+        std::env::remove_var("CHANGELOGS_PYPI_ATTESTATIONS");
+    }
+    assert_eq!(result.unwrap(), PublishResult::Success);
+    std::fs::read_to_string(&log).unwrap()
+}
+
+/// With attestations on, every distribution is signed before upload and twine
+/// uploads the attestations with it.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn python_publish_signs_and_uploads_attestations() {
+    let log = python_publish_log(Some("true"));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected calls: {log}");
+    assert_eq!(lines[0], "python -m build");
+    assert!(
+        lines[1].starts_with("python -m pypi_attestations sign ")
+            && lines[1].ends_with("dist/my_tool-1.0.0.tar.gz"),
+        "sign must cover every distribution: {}",
+        lines[1]
+    );
+    assert!(lines[1].contains("my_tool-1.0.0-py3-none-any.whl"));
+    assert!(
+        lines[2].starts_with("twine upload --attestations "),
+        "twine must upload attestations: {}",
+        lines[2]
+    );
+    for dist in ["my_tool-1.0.0-py3-none-any.whl", "my_tool-1.0.0.tar.gz"] {
+        assert!(
+            lines[2].contains(&format!("dist/{dist} "))
+                || lines[2].ends_with(&format!("dist/{dist}")),
+            "twine must upload {dist}: {}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains(&format!("dist/{dist}.publish.attestation")),
+            "twine must be given {dist}'s attestation: {}",
+            lines[2]
+        );
+    }
+}
+
+/// Without the variable (API-token uploads, which PyPI refuses attestations
+/// for), nothing is signed and twine runs as before.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn python_publish_without_attestations_skips_signing() {
+    for value in [None, Some("false"), Some("")] {
+        let log = python_publish_log(value);
+        assert!(!log.contains("pypi_attestations"), "{value:?}: {log}");
+        assert!(!log.contains("--attestations"), "{value:?}: {log}");
+        assert!(log.contains("twine upload "), "{value:?}: {log}");
+    }
+}
