@@ -210,8 +210,16 @@ impl EcosystemAdapter for PythonAdapter {
             ));
         }
 
+        let attest = attestations_enabled();
+        if attest {
+            sign_attestations(&pkg_path, &dist_files)?;
+        }
+
         let mut cmd = Command::new("twine");
         cmd.arg("upload");
+        if attest {
+            cmd.arg("--attestations");
+        }
 
         if let Some(reg) = registry {
             match reg.to_lowercase().as_str() {
@@ -229,6 +237,12 @@ impl EcosystemAdapter for PythonAdapter {
 
         for file in &dist_files {
             cmd.arg(file);
+        }
+        // twine attaches only the attestations named on its command line.
+        if attest {
+            for file in &dist_files {
+                cmd.arg(attestation_path(file));
+            }
         }
         cmd.current_dir(&pkg_path);
 
@@ -253,6 +267,49 @@ impl EcosystemAdapter for PythonAdapter {
             stderr.trim(),
         )))
     }
+}
+
+/// Whether to sign each distribution with a PEP 740 attestation before upload.
+///
+/// The action sets `CHANGELOGS_PYPI_ATTESTATIONS=true` only when it publishes
+/// through PyPI Trusted Publishing: PyPI accepts attestations only from a
+/// Trusted Publisher, and signing needs the job's GitHub OIDC identity.
+fn attestations_enabled() -> bool {
+    std::env::var("CHANGELOGS_PYPI_ATTESTATIONS")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Where `pypi-attestations sign` writes a distribution's attestation.
+fn attestation_path(dist: &Path) -> std::path::PathBuf {
+    let mut path = dist.as_os_str().to_owned();
+    path.push(".publish.attestation");
+    path.into()
+}
+
+/// Signs each distribution with Sigstore through `pypi-attestations`, which
+/// writes `<file>.publish.attestation` beside it.
+fn sign_attestations(pkg_path: &Path, dist_files: &[std::path::PathBuf]) -> Result<()> {
+    let output = Command::new("python")
+        .args(["-m", "pypi_attestations", "sign"])
+        .args(dist_files)
+        .current_dir(pkg_path)
+        .output()
+        .map_err(|e| {
+            Error::PublishFailed(format!("failed to run 'pypi-attestations sign': {}", e))
+        })?;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::PublishFailed(format!(
+            "pypi-attestations sign failed (exit code {}):\nstdout: {}\nstderr: {}",
+            output.status,
+            stdout.trim(),
+            stderr.trim(),
+        )));
+    }
+    Ok(())
 }
 
 impl PythonAdapter {

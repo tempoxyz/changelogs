@@ -353,6 +353,7 @@ merges, so changelogs pushed after the scheduled run ship in the same release.
 | `auto-merge` | Enable squash auto-merge on the version PR so it merges once required checks pass | `false` |
 | `crate-token` | Crates.io API token for publishing (Rust) | - |
 | `pypi-token` | PyPI API token for publishing (Python) | - |
+| `pypi-attestations` | Sign Python distributions with PEP 740 attestations when publishing through Trusted Publishing | `true` |
 | `draft-releases` | Create GitHub releases as drafts so a later job can attach assets and publish them (needed with immutable releases). The `releaseTags` output lists the tags whose releases were created or are still drafts. | `false` |
 | `working-directory` | Directory of the workspace to release, relative to the repository root. See [Monorepos](#monorepos). The check action takes the same input. | `.` |
 | `publish-mode` | `"registry"` publishes to crates.io/PyPI (default). `"tags-only"` intentionally skips registry authentication; only git tags and GitHub releases are created. When no registry authentication is configured, registry upload is skipped automatically. | `registry` |
@@ -481,7 +482,7 @@ Changelogs supports Python packages using PEP 621 `pyproject.toml` files.
 - `pyproject.toml` with `[project]` section containing `name` and `version`
 - Static version (dynamic versions not supported)
 - Semantic versioning (no PEP 440 epochs or local versions)
-- `python -m build` and `twine` installed (`pip install build twine`)
+- `python -m build` and `twine` installed (`pip install build twine`), plus `pypi-attestations` to attach attestations
 
 **Limitations:**
 - One package per workspace (several workspaces can share a repository; see [Monorepos](#monorepos))
@@ -529,6 +530,12 @@ jobs:
 You also need to register a Trusted Publisher on PyPI under the project's
 **Publishing** settings. The repository, workflow filename, and (optionally)
 environment must match the workflow above.
+
+With Trusted Publishing, the action signs each distribution with a [PEP 740
+attestation](https://docs.pypi.org/attestations/) through Sigstore and uploads
+it with the package, so PyPI shows where and how it was built. Set
+`pypi-attestations: false` to turn this off. Uploads with `pypi-token` carry no
+attestations, since PyPI accepts them only from a Trusted Publisher.
 
 ### Go
 

@@ -16,6 +16,10 @@ inputs:
   pypi-token:
     description: 'PyPI API token for publishing (Python)'
     required: false
+  pypi-attestations:
+    description: 'Sign Python distributions with PEP 740 attestations and upload them with the packages. Applies only to Trusted Publishing (OIDC); PyPI rejects attestations uploaded with an API token.'
+    required: false
+    default: 'true'
   python-version:
     description: 'Python version for building and publishing (Python ecosystem)'
     required: false
@@ -347,14 +351,23 @@ runs:
       shell: bash
       run: pip install build==1.2.2.post1 twine==7.0.0
 
+    # Only Trusted Publishing signs attestations, so only it needs the Sigstore
+    # stack: a token or tags-only release must not fail on installing it.
+    - name: Install pypi-attestations (for Python Trusted Publishing)
+      if: steps.check.outputs.hasChangelogs == 'false' && steps.check.outputs.hasPrereleases == 'false' && inputs.ecosystem == 'python' && inputs.publish-mode != 'tags-only' && inputs.pypi-token == '' && inputs.pypi-attestations == 'true'
+      shell: bash
+      run: pip install pypi-attestations==0.0.32
+
     # Run only for explicit Python publish workflows. Non-Python workflows can
     # also have GitHub OIDC enabled for their own registries, and must not try
     # to exchange that OIDC token with PyPI.
     - name: Configure PyPI auth
+      id: pypi-auth
       if: steps.check.outputs.hasChangelogs == 'false' && steps.check.outputs.hasPrereleases == 'false' && inputs.ecosystem == 'python' && inputs.publish-mode != 'tags-only'
       shell: bash
       env:
         PYPI_TOKEN_INPUT: ${{ inputs.pypi-token }}
+        PYPI_ATTESTATIONS: ${{ inputs.pypi-attestations }}
       run: | # zizmor: ignore[github-env] A masked PyPI credential must be passed to the subsequent publish step.
         if [ -n "$PYPI_TOKEN_INPUT" ]; then
           echo "::add-mask::$PYPI_TOKEN_INPUT"
@@ -383,6 +396,12 @@ runs:
           echo "::add-mask::$api_token"
           echo "TWINE_PASSWORD=$api_token" >> "$GITHUB_ENV"
           echo "Minted short-lived PyPI API token via OIDC"
+          # Attestations are signed with the job's OIDC identity and PyPI only
+          # accepts them from a Trusted Publisher, so only this mode attaches them.
+          if [ "$PYPI_ATTESTATIONS" = "true" ]; then
+            echo "attestations=true" >> "$GITHUB_OUTPUT"
+            echo "Signing distributions with PEP 740 attestations"
+          fi
         else
           echo "No pypi-token input and no OIDC available (workflow needs 'permissions: id-token: write'). Publish will skip with 'no token'."
         fi
@@ -397,6 +416,7 @@ runs:
         ECOSYSTEM_INPUT: ${{ inputs.ecosystem }}
         PUBLISH_MODE: ${{ inputs.publish-mode }}
         TWINE_USERNAME: __token__
+        CHANGELOGS_PYPI_ATTESTATIONS: ${{ steps.pypi-auth.outputs.attestations }}
         # TWINE_PASSWORD is set via $GITHUB_ENV by the "Configure PyPI auth" step
         # (either from inputs.pypi-token or minted via OIDC trusted publishing).
       run: |
