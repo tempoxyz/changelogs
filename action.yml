@@ -349,7 +349,14 @@ runs:
     - name: Install Python build tools (for Python ecosystem)
       if: steps.check.outputs.hasChangelogs == 'false' && steps.check.outputs.hasPrereleases == 'false' && inputs.ecosystem == 'python'
       shell: bash
-      run: pip install build==1.2.2.post1 twine==7.0.0 pypi-attestations==0.0.32
+      run: pip install build==1.2.2.post1 twine==7.0.0
+
+    # Only Trusted Publishing signs attestations, so only it needs the Sigstore
+    # stack: a token or tags-only release must not fail on installing it.
+    - name: Install pypi-attestations (for Python Trusted Publishing)
+      if: steps.check.outputs.hasChangelogs == 'false' && steps.check.outputs.hasPrereleases == 'false' && inputs.ecosystem == 'python' && inputs.publish-mode != 'tags-only' && inputs.pypi-token == '' && inputs.pypi-attestations == 'true'
+      shell: bash
+      run: pip install pypi-attestations==0.0.32
 
     # Run only for explicit Python publish workflows. Non-Python workflows can
     # also have GitHub OIDC enabled for their own registries, and must not try
