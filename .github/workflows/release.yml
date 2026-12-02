@@ -198,8 +198,9 @@ jobs:
           if [[ "$PUBLISH_RESULT" == success ]]; then
             tags+=$'\n'"$PUBLISHED_TAG"
           fi
-          for tag in $(sort -u <<< "$tags"); do
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
             gh workflow run binary.yml \
               --ref "$GITHUB_REF_NAME" \
               --field tag="$tag"
-          done
+          done < <(sort -u <<< "$tags")
