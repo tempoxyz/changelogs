@@ -2,9 +2,10 @@
 # branches/tags and create or update pull requests and GitHub releases.
 subject: repo:tempoxyz@211589300/changelogs@1141722002:ref:refs/heads/master
 claim_pattern:
-  # This job is defined directly, so match workflow_ref rather than the
-  # job_workflow_ref claim used for reusable workflows.
-  workflow_ref: tempoxyz/changelogs/\.github/workflows/release\.yml@refs/heads/master
+  # job_workflow_ref names the file that defines the job: release.yml for its
+  # own jobs, and the called file for jobs of a reusable workflow it calls, so
+  # the crates-verify.yml dry run does not match.
+  job_workflow_ref: tempoxyz/changelogs/\.github/workflows/release\.yml@refs/heads/master
 permissions:
   contents: write
   pull_requests: write
